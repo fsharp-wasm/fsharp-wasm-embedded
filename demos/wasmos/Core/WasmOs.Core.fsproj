@@ -1,14 +1,21 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- The model of WasmOS: pure, no host.  It runs under .NET (Tests/) and is compiled to WebAssembly GC with the browser project that references it. -->
+  <!-- The model of WasmOS: pure, no host.  It runs under .NET (Tests/) and is compiled to WebAssembly GC with the browser project that references it.  The kernel of the processes (FSharp.Wasm.Actors) and
+       the JSON of the wire (FSharp.Wasm.Data) are the checkout of fsharp-wasm-core next to this repository, or FSHARP_CORE_DIR. -->
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <LangVersion>preview</LangVersion>
     <AssemblyName>WasmOs.Core</AssemblyName>
     <NoWarn>$(NoWarn);NU1900</NoWarn>
+    <CoreRepo Condition="'$(FSHARP_CORE_DIR)' != ''">$(FSHARP_CORE_DIR)</CoreRepo>
+    <CoreRepo Condition="'$(CoreRepo)' == ''">$(MSBuildThisFileDirectory)../../../../fsharp-wasm-core</CoreRepo>
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="$(CoreRepo)/FSharp.Wasm.Actors/FSharp.Wasm.Actors.fsproj" />
+    <ProjectReference Include="$(CoreRepo)/FSharp.Wasm.Data/FSharp.Wasm.Data.fsproj" />
+    <Compile Include="Apps.fs" />
+    <Compile Include="Wire.fs" />
     <Compile Include="Model.fs" />
   </ItemGroup>
 

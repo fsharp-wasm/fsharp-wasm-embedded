@@ -33,9 +33,9 @@ It ends with a verdict and a report you can copy. **Sending one in is a contribu
 
 ## WasmOS: the same application in the chrome of each system
 
-[`demos/wasmos`](demos/wasmos) is a small desktop in F# — windows you drag, resize and minimise, a launcher, five apps — that is **Windows, macOS, Android or a Linux desktop** from one program: the model is a
+[`demos/wasmos`](demos/wasmos) is a small desktop in F# — windows you drag, resize and minimise, a launcher, five apps of its own and nine programs of the platform that run as processes under a kernel — that is **Windows, macOS, Android or a Linux desktop** from one program: the model is a
 pure function (tested under .NET), the module states the DOM and the class of the screen, and a stylesheet makes each system look as it does. It shows what the shell is for, before there is a shell. Live in the
-[runtime's demos](https://fsharp-wasm.github.io/fsharp-wasm-runtime/demos/wasmos/) once the site is deployed; `node tests/e2e/wasmos.mjs` in the runtime drives it (46 checks).
+[runtime's demos](https://fsharp-wasm.github.io/fsharp-wasm-runtime/demos/wasmos/) once the site is deployed; `node tests/e2e/wasmos.mjs` in the runtime drives it (55 checks, 2026-12-04). How the hosted apps run, and what is measured about it: [decision 0003](docs/decisions/0003-wasmos-kernel.md).
 
 | Windows | macOS |
 |---|---|

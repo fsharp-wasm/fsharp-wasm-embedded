@@ -1,9 +1,9 @@
 # 0002. The apps of WasmOS as processes, and the stream between an app and the renderer
 
-Status: **roadmap**, 2026-11-26, from the maintainer ("the apps in the OS are separate wasm modules under our Erlang-style orchestrator; the rendering pipeline needs a streaming protocol, so that the
-renderer integrates our TEA streams"). Nothing of it is built; this record says how it fits what exists and in what order it could be built. The maintainer decides.
+Status: **roadmap**; its first step in a form that needs no worker is built (2026-12-04, see [0003](0003-wasmos-kernel.md): hosted apps as processes under the kernel of `FSharp.Wasm.Actors`, in frames; the patch stream and the compositor are not). 2026-11-26, from the maintainer ("the apps in the OS are separate wasm modules under our Erlang-style orchestrator; the rendering pipeline needs a streaming protocol, so that the
+renderer integrates our TEA streams"). When it was written nothing of it was built; this record says how it fits what exists and in what order it could be built. The maintainer decides.
 
-## Where WasmOS is today
+## Where WasmOS was on 2026-11-26
 
 One module, one model: the desktop (windows, launcher, menu) and the five apps (Notes, Todo, Primes, Task Manager, Settings) are one F# program whose model is a pure function (40 checks under .NET) and whose view
 states the DOM; the page's CSS makes it look like Windows, macOS, Android or a Linux desktop. An app cannot fail alone, cannot be loaded alone and cannot be written by someone else.

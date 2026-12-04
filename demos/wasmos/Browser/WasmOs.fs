@@ -2,6 +2,8 @@
 /// Windows, macOS, Android or a Linux desktop is the class of the screen and the CSS of the page, and the little that differs in content (a menu bar, a navigation bar) is decided here.
 module Demos.WasmOs
 
+open FSharp.Wasm.Actors
+open WasmOs.Apps
 open WasmOs.Model
 open Browser.Html
 open Browser.Elmish.Core
@@ -10,15 +12,7 @@ open Browser.Timing
 let private pad2 (n: int) : string = if n < 10 then "0" + string n else string n
 let private clockText (m: Model) : string = pad2 (m.Minutes / 60) + ":" + pad2 (m.Minutes % 60)
 
-let private glyph (app: App) : string =
-    match app with
-    | Notes -> "N"
-    | Todo -> "T"
-    | Primes -> "π"
-    | Tasks -> "M"
-    | Settings -> "S"
-
-let private appIcon (app: App) = span { class' ("icon app-" + appClass app); attr "aria-hidden" "true"; glyph app }
+let private appIcon (app: App) = span { class' ("icon app-" + appClass app); attr "aria-hidden" "true"; (manifest app).Glyph }
 
 let private ctl (dispatch: Dispatch<Msg>) (cls: string) (label: string) (msg: Msg) =
     button {
@@ -107,29 +101,57 @@ let private primesBody (m: Model) (dispatch: Dispatch<Msg>) =
         | None -> el "p" { class' "foot"; "Nothing counted yet." }
     }
 
+/// The name of the window that a process belongs to, for the lines about what happened to it.
+let private whose (m: Model) (pid: int) : string =
+    match m.Wins |> List.tryFind (fun w -> w.Pid = pid) with
+    | Some w -> appTitle w.App
+    | None -> "process " + string pid
+
 let private tasksBody (m: Model) (dispatch: Dispatch<Msg>) =
+    let rows = processes m
     div {
         class' "body tasks-body"
         table {
-            thead { tr { th { "Name" }; th { "State" }; th { "" } } }
+            thead { tr { th { "Name" }; th { "PID" }; th { "State" }; th { "Handled" }; th { "Restarts" }; th { "Lost" }; th { "" } } }
             tbody {
-                for w in m.Wins do
+                for r in rows do
                     tr {
-                        key' (string w.Id)
-                        td { appIcon w.App; span { " " + appTitle w.App } }
-                        td { if w.Minimized then "Minimised" else "Running" }
+                        key' (string r.WinId)
+                        td { appIcon r.App; span { " " + appTitle r.App } }
+                        td { if r.Pid = 0 then "–" else string r.Pid }
+                        td { class' ("pstate " + (if r.State = "idle" || r.State = "busy" then "ok" elif r.State = "stopped" then "bad" else "")); r.State }
+                        td { if r.Pid = 0 then "" else string r.Handled }
+                        td { if r.Pid = 0 then "" else string r.Restarts }
+                        td { if r.Pid = 0 then "" else string r.Lost }
                         td {
+                            class' "acts"
+                            when' (r.Pid <> 0) (
+                                button {
+                                    class' "btn small"
+                                    ariaLabel ("Restart " + appTitle r.App)
+                                    onClick (fun () -> dispatch (Restart r.WinId))
+                                    "Restart"
+                                })
                             button {
                                 class' "btn small"
-                                ariaLabel ("End task " + appTitle w.App)
-                                onClick (fun () -> dispatch (Close w.Id))
+                                ariaLabel ("End task " + appTitle r.App)
+                                onClick (fun () -> dispatch (Close r.WinId))
                                 "End task"
                             }
                         }
                     }
             }
         }
-        el "p" { class' "foot"; string (List.length m.Wins) + " windows open, " + skinName m.Skin + " skin" }
+        el "p" {
+            class' "foot"
+            string (List.length m.Wins) + " windows, " + string (rows |> List.filter (fun r -> r.Pid <> 0) |> List.length) + " processes under the kernel, " + skinName m.Skin + " skin"
+        }
+        when' (not m.Notices.IsEmpty) (
+            ul {
+                class' "events"
+                for (i, (pid, n)) in m.Notices |> List.truncate 5 |> List.indexed do
+                    li { key' (string i); strong (whose m pid); span { " " + noticeText n } }
+            })
     }
 
 let private settingsBody (m: Model) (dispatch: Dispatch<Msg>) =
@@ -173,13 +195,48 @@ let private settingsBody (m: Model) (dispatch: Dispatch<Msg>) =
         el "p" { class' "foot"; "One F# program compiled to WebAssembly GC. The system is a skin: the windows, the apps and the state are the same in all of them." }
     }
 
-let private body (m: Model) (dispatch: Dispatch<Msg>) (app: App) =
-    match app with
+/// A hosted app: its page in a frame of its own, for as long as its process lives.  A process that was started again gets a fresh frame (the number of its lives is in the key and in the address),
+/// one that was given up on says so, and can be revived.
+let private hostedBody (m: Model) (dispatch: Dispatch<Msg>) (w: Win) =
+    let mf = manifest w.App
+    match procOf m w with
+    | Some p when alive p ->
+        div {
+            class' "body frame-body"
+            el "iframe" {
+                key' ("proc-" + string p.Pid + "." + string p.Restarts)
+                attr "id" ("proc-" + string p.Pid)
+                class' "frame"
+                attr "title" mf.Title
+                attr "src" (mf.Url + "&life=" + string p.Restarts)
+            }
+            when' (not (Kernel.isRunning p)) (
+                div {
+                    class' "overlay"
+                    attr "role" "status"
+                    span { if p.Restarts = 0 then "Starting " + mf.Title + "…" else "Started again (" + string p.Restarts + "): " + mf.Title + "…" }
+                })
+        }
+    | _ ->
+        div {
+            class' "body stopped-body"
+            strong (mf.Title + " has stopped")
+            p "It failed more often than its supervisor allows, so the system does not start it again by itself."
+            button {
+                class' "btn"
+                onClick (fun () -> dispatch (Revive w.Id))
+                "Start it again"
+            }
+        }
+
+let private body (m: Model) (dispatch: Dispatch<Msg>) (w: Win) =
+    match w.App with
     | Notes -> notesBody m dispatch
     | Todo -> todoBody m dispatch
     | Primes -> primesBody m dispatch
     | Tasks -> tasksBody m dispatch
     | Settings -> settingsBody m dispatch
+    | Hosted _ -> hostedBody m dispatch w
 
 // ── windows ──
 
@@ -207,6 +264,10 @@ let private winView (m: Model) (dispatch: Dispatch<Msg>) (front: int option) (w:
                 onPointerCancel (fun () -> dispatch PointerUp)
                 appIcon w.App
                 span { class' "title"; appTitle w.App }
+                when' (w.Pid <> 0) (
+                    match procOf m w with
+                    | Some p -> span { class' ("pstate " + (if Kernel.isRunning p then "ok" elif alive p then "" else "bad")); Kernel.statusText p.Status }
+                    | None -> Browser.Html.Elements.empty)
             }
             div {
                 class' "ctls"
@@ -215,7 +276,7 @@ let private winView (m: Model) (dispatch: Dispatch<Msg>) (front: int option) (w:
                 ctl dispatch "close" "Close" (Close w.Id)
             }
         }
-        div { class' "content"; body m dispatch w.App }
+        div { class' "content"; body m dispatch w }
         div {
             class' "grip"
             onPointerDown (fun x y -> dispatch (PressGrip(w.Id, int x, int y)))
@@ -261,6 +322,9 @@ let private topBar (m: Model) (dispatch: Dispatch<Msg>) (front: Win option) =
             span { class' "battery"; attr "aria-hidden" "true" }
         }
 
+/// What the launcher shows: the apps of the shell, and the hosted programs that are open.
+let private launcherApps (m: Model) : App list = builtins @ (m.Wins |> List.map (fun w -> w.App) |> List.filter isHosted)
+
 let private launcherItem (m: Model) (dispatch: Dispatch<Msg>) (front: Win option) (app: App) =
     let running = m.Wins |> List.exists (fun w -> w.App = app)
     let active = (match front with Some w -> w.App = app | None -> false)
@@ -287,7 +351,7 @@ let private launcher (m: Model) (dispatch: Dispatch<Msg>) (front: Win option) =
         div {
             class' "launcher"
             button { class' "start"; ariaLabel (if m.Skin = Windows then "Start" else "All apps"); onClick (fun () -> dispatch ToggleMenu) }
-            div { class' "items"; for app in apps do launcherItem m dispatch front app }
+            div { class' "items"; for app in launcherApps m do launcherItem m dispatch front app }
             span { class' "tray"; span { class' "clock"; clockText m } }
         }
 
@@ -313,20 +377,31 @@ let private menu (m: Model) (dispatch: Dispatch<Msg>) =
 
 // ── the program ──
 
+let private nowMs () : int64 = int64 (highNow ())
+
 let init () =
     init,
     [ fun dispatch ->
         dispatch (Tick(localMinutes ()))
-        setInterval 15000 (fun () -> dispatch (Tick(localMinutes ()))) |> ignore ]
+        setInterval 15000 (fun () -> dispatch (Tick(localMinutes ()))) |> ignore
+        // the clock of the kernel: the watchdog looks at every process, and the idle ones are pinged
+        setInterval 250 (fun () -> dispatch (Pulse(nowMs ()))) |> ignore ]
+
+/// The frame of a process is found by number, at every message and every post: when the process is started again its frame is a new element with the same id.
+let private frameOf (pid: int) : string = "#proc-" + string pid
 
 /// The model decides; the effects it names are carried out here, and their answers come back as messages.
 let update (msg: Msg) (m: Model) : Model * Cmd<Msg> =
     let m', effects = WasmOs.Model.update msg m
-    let run (CountPrimes limit) =
+    let run (effect: Effect) =
         fun (dispatch: Dispatch<Msg>) ->
-            let t0 = highNow ()
-            let count = countPrimes limit
-            dispatch (PrimesDone(limit, count, highNow () - t0))
+            match effect with
+            | CountPrimes limit ->
+                let t0 = highNow ()
+                let count = countPrimes limit
+                dispatch (PrimesDone(limit, count, highNow () - t0))
+            | Post(pid, text) -> Browser.Events.postToFrame (frameOf pid) text
+            | Listen pid -> Browser.Events.onFrameMessage (frameOf pid) (fun text -> dispatch (FrameSaid(pid, text, nowMs ())))
     m', List.map run effects
 
 let view (m: Model) (dispatch: Dispatch<Msg>) =
@@ -359,7 +434,7 @@ let view (m: Model) (dispatch: Dispatch<Msg>) =
                 onClick (fun () -> dispatch CloseMenu)
                 div {
                     class' "icons"
-                    for app in apps do
+                    for app in onDesktop do
                         button {
                             key' (appClass app)
                             class' "dicon"

@@ -27,9 +27,20 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      # The kernel of the processes (FSharp.Wasm.Actors) and the JSON of the wire (FSharp.Wasm.Data) are the libraries of fsharp-wasm-core, pinned to a commit: bump the pin when they change.
+      - name: Check out fsharp-wasm-core (the standard libraries)
+        uses: actions/checkout@v6
+        with:
+          repository: fsharp-wasm/fsharp-wasm-core
+          ref: 229c4a868eeeb5f65528b34c6b07fab1c4ae3d8c
+          path: .deps/fsharp-wasm-core
+          submodules: true
+
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: "10.0.x"
 
-      - name: The model of WasmOS under .NET (windows, gestures, the Android navigation, the apps)
+      - name: The model of WasmOS under .NET (windows, gestures, the Android navigation, the apps, the processes and the wire)
+        env:
+          FSHARP_CORE_DIR: ${{ github.workspace }}/.deps/fsharp-wasm-core
         run: dotnet run --project demos/wasmos/Tests -c Release

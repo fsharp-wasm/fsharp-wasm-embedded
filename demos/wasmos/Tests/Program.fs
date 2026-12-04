@@ -1,4 +1,7 @@
-// The model of WasmOS under .NET: windows, focus, the gestures, the Android navigation, the apps.   dotnet run --project demos/wasmos/Tests
+// The model of WasmOS under .NET: windows, focus, the gestures, the Android navigation, the apps, the processes of the hosted apps and the wire to their pages.   dotnet run --project demos/wasmos/Tests
+open FSharp.Wasm.Actors
+open WasmOs
+open WasmOs.Apps
 open WasmOs.Model
 
 let mutable failed = 0
@@ -74,6 +77,126 @@ check "RunPrimes asks the world to count, and the answer is kept" (
 check "formatMs: one decimal" (formatMs 0.04 = "0.0" && formatMs 2.34 = "2.3" && formatMs 12.0 = "12.0" && formatMs 0.96 = "1.0")
 check "wordCount" (wordCount "" = 0 && wordCount "  one  two\nthree\t" = 3 && wordCount "x" = 1)
 check "the clock is set by Tick" ((run [ Tick 615 ] init).Minutes = 615)
+
+
+// ── the registry of apps ──
+let hostedIds = hostedManifests |> List.map fst
+check "the hosted apps have distinct ids, a page of their own that speaks the contract (?wasmos), and a budget" (
+    List.length (List.distinct hostedIds) = List.length hostedIds
+    && hostedManifests |> List.forall (fun (_, mf) -> mf.Url.EndsWith "?wasmos" && mf.BudgetMs >= 1000L))
+check "every app has a title, a class and a size that fits the screen of the desktops" (
+    apps |> List.forall (fun a -> let mf = manifest a in let w, h = mf.Size in mf.Title <> "" && mf.Class <> "" && w <= 800 && h <= 480))
+check "the apps of the shell are not hosted, the others are" (builtins |> List.forall (isHosted >> not) && hostedIds |> List.forall (fun id -> isHosted (Hosted id)))
+check "an app that is not in the registry is shown as such, and is not a process" (not (isHosted (Hosted "nothing")) && appTitle (Hosted "nothing") = "Unknown app")
+check "a window opens on the screen, for every app and on the desktops" (
+    apps |> List.forall (fun a -> let w = win a (run [ Open a ] init) in w.X >= 0 && w.Y >= 0 && w.X + w.W <= 920 && w.Y + w.H <= 580))
+
+// ── processes: a hosted app is a process under the kernel ──
+let both (msgs: Msg list) (m: Model) : Model * Effect list =
+    msgs |> List.fold (fun (acc, fx) msg -> let a, f = update msg acc in a, fx @ f) (m, [])
+let lab = Hosted "probe"
+let say (pid: int) (now: int64) (text: string) = FrameSaid(pid, text, now)
+let up pid now = say pid now """{"wasmos":1,"type":"up"}"""
+let handled pid now (n: int) = say pid now (sprintf """{"wasmos":1,"type":"handled","seq":%d}""" n)
+let kept pid now (s: string) = say pid now (sprintf """{"wasmos":1,"type":"checkpoint","state":"%s"}""" s)
+let trapped pid now = say pid now """{"wasmos":1,"type":"crashed","why":"unreachable"}"""
+let opened, openFx = both [ Open Notes; Open lab ] init
+let pid0 = (win lab opened).Pid
+let proc (a: App) (m: Model) = procOf m (win a m) |> Option.get
+let posts (fx: Effect list) = fx |> List.choose (function Post(p, t) -> Some(p, t) | _ -> None)
+let restarts (a: App) (m: Model) = (proc a m).Restarts
+
+check "an app of the shell has no process; a hosted app has one, and the page is told to listen to its frame" (
+    (win Notes opened).Pid = 0 && pid0 > 0 && openFx = [ Listen pid0 ] && procOf opened (win Notes opened) = None)
+check "a process is starting until its page says it is up, then it is idle" (
+    (proc lab opened).Status = ProcStatus.Starting && (proc lab (run [ up pid0 10L ] opened)).Status = ProcStatus.Idle)
+check "opening a hosted app that is open does not start another process" (let m, fx = both [ Open lab ] opened in m.Kernel.Procs.Length = 1 && fx = [])
+check "the process of a hosted app has the budget of its manifest" ((proc lab opened).Spec.BudgetMs = (manifest lab).BudgetMs)
+
+// the ping: an idle process is asked once a second, and the answer is what keeps it alive
+let alive0 = run [ up pid0 10L ] opened
+check "no ping before the second is over" (let _, fx = both [ Pulse 500L ] alive0 in posts fx = [])
+let pinged, pingFx = both [ Pulse 1000L ] alive0
+check "an idle process is pinged once a second, with a number" (
+    (match posts pingFx with
+     | [ p, t ] -> p = pid0 && Wire.decode t = Wire.Noise && t.Contains "\"seq\":1" && t.Contains "\"ping\""
+     | _ -> false)
+    && (proc lab pinged).Status = ProcStatus.Busy)
+check "a process that is busy is not pinged again" (let _, fx = both [ Pulse 2100L ] pinged in posts fx = [])
+let answered = run [ handled pid0 1010L 1 ] pinged
+check "the answer ends the message: the process is idle again, and the kernel knows how long it took" (
+    let p = proc lab answered in p.Status = ProcStatus.Idle && p.Handled = 1 && p.LastMs = 10L)
+check "a late or repeated answer changes nothing" (run [ handled pid0 1020L 1; handled pid0 1030L 7 ] answered |> fun m -> proc lab m = proc lab answered)
+check "the next ping is a second after the last" (let _, fx = both [ Pulse 1500L; Pulse 2000L ] answered in (posts fx |> List.length) = 1)
+
+// the watchdog: a page whose event loop is blocked does not answer
+let notices (m: Model) = m.Notices |> List.map snd
+let hung = run [ Pulse 1000L; Pulse 4100L ] alive0
+check "a page that does not answer within its budget is ended and started again" (
+    let p = proc lab hung
+    p.Status = ProcStatus.Starting && p.Restarts = 1 && p.Dropped = 1 && List.contains Notice.TimedOut (notices hung) && List.contains Notice.Restarted (notices hung))
+check "a page that is not up within the start budget is ended too" (let m = run [ Pulse 15500L ] opened in (proc lab m).Restarts = 1)
+check "the restart keeps the window and the process number" ((win lab hung).Pid = pid0 && List.length hung.Wins = 2)
+
+// the state: what the page hands over comes back
+let kept7 = run [ up pid0 10L; kept pid0 20L "7" ] opened
+let reborn, rebornFx = both [ trapped pid0 30L; up pid0 40L ] kept7
+check "a trap ends the process and it starts again" ((proc lab (run [ trapped pid0 30L ] kept7)).Status = ProcStatus.Starting && List.contains Notice.Trapped (notices (run [ trapped pid0 30L ] kept7)))
+check "the state of the life before is handed to the page once it says it is up again" (posts rebornFx = [ pid0, Wire.restore "7" ] && reborn.Restoring = [])
+check "nothing is handed back before the page is up" (let m, fx = both [ trapped pid0 30L ] kept7 in posts fx = [] && m.Restoring = [ pid0, "7" ])
+check "a state that has been the death of the process twice in a row is not handed back a third time" (
+    let m, fx = both [ trapped pid0 30L; up pid0 40L; trapped pid0 50L; up pid0 60L ] kept7
+    posts fx = [ pid0, Wire.restore "7" ] && m.Restoring = [] && (proc lab m).Restarts = 2)
+check "a message handled in between ends the run of failures" (
+    let _, fx = both [ trapped pid0 30L; up pid0 40L; Pulse 1100L; handled pid0 1105L 1; trapped pid0 1200L; up pid0 1300L ] kept7
+    List.length (posts fx |> List.filter (fun (_, t) -> t = Wire.restore "7")) = 2)
+
+// the supervisor: more restarts than the intensity allows, and the process is given up
+let gaveUp = run [ trapped pid0 100L; up pid0 110L; trapped pid0 200L; up pid0 210L; trapped pid0 300L; up pid0 310L; trapped pid0 400L ] kept7
+check "more restarts within the window than the manifest allows: the process is stopped, and the window says so" (
+    (proc lab gaveUp).Status = ProcStatus.Stopped && not (alive (proc lab gaveUp)) && List.contains Notice.GivenUp (notices gaveUp) && List.length gaveUp.Wins = 2)
+check "a process that is given up takes no more events" (run [ up pid0 500L; trapped pid0 600L ] gaveUp |> fun m -> proc lab m = proc lab gaveUp)
+let revived, reviveFx = both [ Revive (win lab gaveUp).Id ] gaveUp
+check "starting a given-up app again is a new process in the same window, from its init" (
+    let w = win lab revived in w.Pid <> pid0 && (procOf revived w |> Option.get).Status = ProcStatus.Starting && reviveFx = [ Listen w.Pid ] && procOf revived w <> None
+    && Kernel.tryFind pid0 revived.Kernel = None && (win lab revived).Id = (win lab gaveUp).Id)
+
+// ending a process from outside
+let killed = run [ up pid0 10L; Restart (win lab opened).Id ] opened
+check "restarting from the Task Manager ends the instance and starts it again" (
+    let p = proc lab killed in p.Restarts = 1 && p.Status = ProcStatus.Starting && List.contains Notice.Killed (notices killed))
+check "restarting an app of the shell does nothing" (run [ Restart (win Notes opened).Id ] opened = opened)
+
+// closing
+check "closing the window of a hosted app ends its process" (
+    let m = run [ Close (win lab opened).Id ] opened in m.Kernel.Procs = [] && ids m = [ Notes ])
+check "on Android, Back closes the hosted app in front and its process" (
+    let m = run [ SetSkin Android; Open lab; Back ] init in m.Wins = [] && m.Kernel.Procs = [])
+check "the process of a window that is minimised goes on" (let m = run [ up pid0 10L; Minimize (win lab opened).Id ] opened in (proc lab m).Status = ProcStatus.Idle)
+
+// the frames
+check "a frame that says something that is not the contract is not heard" (
+    let m, fx = both [ say pid0 5L "hello"; say pid0 6L """{"type":"up"}"""; say pid0 7L """{"wasmos":2,"type":"up"}""" ] opened
+    fx = [] && (proc lab m) = (proc lab opened))
+check "a frame of a process that is gone is not heard" (let m, fx = both [ say 99 5L """{"wasmos":1,"type":"up"}""" ] opened in fx = [] && m.Kernel = opened.Kernel)
+
+// the Task Manager
+check "the process table: an app of the shell is in the shell, a hosted app has its number, its state and its restarts" (
+    let rows = processes hung
+    (rows |> List.find (fun r -> r.App = Notes)).State = "in the shell"
+    && (let r = rows |> List.find (fun r -> r.App = lab) in r.Pid = pid0 && r.State = "starting" && r.Restarts = 1 && r.Last = "started again"))
+
+// the wire
+check "wire: the words a page says" (
+    Wire.decode """{"wasmos":1,"type":"up"}""" = Wire.Up
+    && Wire.decode """{"wasmos":1,"type":"handled","seq":12}""" = Wire.Handled 12
+    && Wire.decode """{"wasmos":1,"type":"checkpoint","state":"{\"n\":3}"}""" = Wire.Checkpoint "{\"n\":3}"
+    && Wire.decode """{"wasmos":1,"type":"snapshot","state":"x"}""" = Wire.Checkpoint "x"
+    && Wire.decode """{"wasmos":1,"type":"crashed","why":"unreachable"}""" = Wire.Crashed "unreachable")
+check "wire: what is not the contract is noise" (
+    [ ""; "null"; "[]"; "{"; """{"wasmos":1}"""; """{"wasmos":1,"type":"dance"}""" ] |> List.forall (fun t -> Wire.decode t = Wire.Noise))
+check "wire: the shell's words are JSON with the contract's tag" (
+    Wire.message 3 "ping" = """{"wasmos":1,"type":"message","seq":3,"kind":"ping"}""" && Wire.ask = """{"wasmos":1,"type":"ask"}""" && Wire.restore "5" = """{"wasmos":1,"type":"restore","state":"5"}""")
 
 if failed > 0 then
     printfn "\n%d failed" failed
